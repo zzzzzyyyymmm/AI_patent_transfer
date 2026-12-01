@@ -1,0 +1,15 @@
+﻿year,source_file,raw_record_count,domestic_record_count,ipc_matched_record_count,keyword_matched_record_count,direct_keep_record_count,final_retained_record_count,output_file
+2011,中国全量专利转让数据2011年.xlsx,69924,51617,6988,39,3041,3080,ai_patent_transfer_2011.csv
+2012,中国全量专利转让数据2012年.xlsx,88526,63405,9043,57,4159,4216,ai_patent_transfer_2012.csv
+2013,中国全量专利转让数据2013年.xlsx,103182,79473,11413,60,5476,5536,ai_patent_transfer_2013.csv
+2014,中国全量专利转让数据2014年.xlsx,110847,83445,13313,94,7260,7354,ai_patent_transfer_2014.csv
+2015,中国全量专利转让数据2015年.xlsx,151768,107699,15350,103,6217,6320,ai_patent_transfer_2015.csv
+2016,中国全量专利转让数据2016年.xlsx,189757,146060,18254,167,8037,8204,ai_patent_transfer_2016.csv
+2017,中国全量专利转让数据2017年.xlsx,266140,224510,31070,279,13432,13711,ai_patent_transfer_2017.csv
+2018,中国全量专利转让数据2018年.xlsx,267442,228908,29863,396,13531,13927,ai_patent_transfer_2018.csv
+2019,中国全量专利转让数据2019年.xlsx,321313,279773,36776,557,17193,17750,ai_patent_transfer_2019.csv
+2020,中国全量专利转让数据2020年.xlsx,440646,390437,63174,1108,30950,32058,ai_patent_transfer_2020.csv
+2021,中国全量专利转让数据2021年.xlsx,505960,458549,81258,1725,34460,36185,ai_patent_transfer_2021.csv
+2022,中国全量专利转让数据2022年.xlsx,483430,438860,71181,1623,36701,38324,ai_patent_transfer_2022.csv
+2023,中国全量专利转让数据2023年.xlsx,500712,460402,69214,1772,34926,36698,ai_patent_transfer_2023.csv
+2024,中国全量专利转让数据2024年.xlsx,561376,508957,80843,2526,39663,42189,ai_patent_transfer_2024.csv
