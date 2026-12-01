@@ -3,12 +3,15 @@ from __future__ import annotations
 import argparse
 import csv
 import re
+import json
+from revision_common import actor, text, date_iso, consolidate_events, require_empty, save_manifest
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
 import pandas as pd
 from openpyxl import load_workbook
+from xlsx_stream import records as stream_records
 
 
 ROOT = Path(__file__).resolve().parent
@@ -146,10 +149,7 @@ def normalize_tag(value: object) -> str:
 
 
 def normalize_org_name(value: object) -> str:
-    text = normalize_text(value)
-    if not text:
-        return ""
-    return WHITESPACE_RE.sub("", text)
+    return actor(value)
 
 
 def contains_foreign_keyword(address: str) -> bool:
@@ -260,289 +260,131 @@ def build_retained_row(
     return retained
 
 
-def process_year_file(
-    year: int,
-    source_path: Path,
-    rules: list[HierarchyRule],
-    output_dir: Path,
-    direct_keep_prefixes: tuple[str, ...] | None,
-) -> tuple[dict[str, object], dict[str, object]]:
-    wb = load_workbook(source_path, read_only=True, data_only=True)
-    ws = wb[wb.sheetnames[0]]
-
-    rows = ws.iter_rows(values_only=True)
-    raw_headers = list(next(rows))
-    kept_indices = [index for index, header in enumerate(raw_headers) if normalize_text(header)]
-    output_headers = [normalize_text(raw_headers[index]) for index in kept_indices]
-    csv_headers = output_headers + [
-        "AI一级分类tags",
-        "AI二级分类tags",
-        "AI三级分类tags",
-        "是否国内样本",
-        "IPC是否命中AI分类",
-        "AI命中关键词",
-        "AI保留依据",
-        "清洗剔除原因",
-    ]
-
-    required_columns = ["申请人城市", "受让人地址", "IPC主分类号", "IPC分类号", "摘要文本", "转让人", "受让人"]
-    missing = [column for column in required_columns if column not in output_headers]
-    if missing:
-        raise ValueError(f"{source_path.name} 缺少必要列: {missing}")
-
-    header_to_index = {header: index for header, index in zip(output_headers, kept_indices)}
-    output_path = output_dir / f"ai_patent_transfer_{year}.csv"
-
-    raw_count = 0
-    domestic_count = 0
-    ipc_match_count = 0
-    keyword_match_count = 0
-    direct_keep_count = 0
-    final_count = 0
-    network_record_count = 0
-
-    transferors: set[str] = set()
-    assignees: set[str] = set()
-    nodes: set[str] = set()
-    edges: set[tuple[str, str]] = set()
-
-    with output_path.open("w", encoding="utf-8-sig", newline="") as csv_file:
-        writer = csv.DictWriter(csv_file, fieldnames=csv_headers)
-        writer.writeheader()
-
-        for row in rows:
-            row_values = list(row)
-            raw_count += 1
-
-            city = normalize_text(row_values[header_to_index["申请人城市"]])
-            assignee_address = normalize_text(row_values[header_to_index["受让人地址"]])
-
-            domestic = bool(city) and bool(assignee_address) and not contains_foreign_keyword(assignee_address)
-            if not domestic:
-                continue
-
-            domestic_count += 1
-
-            ipc_code = pick_primary_ipc(
-                row_values[header_to_index["IPC主分类号"]],
-                row_values[header_to_index["IPC分类号"]],
-            )
-            matched_rules = [rule for rule in rules if rule.matches(ipc_code)]
-            if not matched_rules:
-                continue
-
-            ipc_match_count += 1
-
-            abstract_text = normalize_match_text(row_values[header_to_index["摘要文本"]])
-            keyword_hit_rules = [rule for rule in matched_rules if rule.matched_keywords(abstract_text)]
-            keyword_matched_rules = select_most_specific_rules(keyword_hit_rules)
-            best_rules = select_most_specific_rules(matched_rules)
-            direct_keep_rules = [rule for rule in best_rules if qualifies_direct_keep(rule, direct_keep_prefixes)]
-            final_rules = ordered_unique(keyword_matched_rules if keyword_matched_rules else direct_keep_rules)
-            if not final_rules:
-                continue
-
-            retention_basis: list[str] = []
-            if keyword_matched_rules:
-                keyword_match_count += 1
-                retention_basis.append("摘要关键词")
-            if (not keyword_matched_rules) and direct_keep_rules:
-                direct_keep_count += 1
-                retention_basis.append("具体IPC规则")
-            final_count += 1
-
-            level1_tags = ordered_unique(rule.level1 for rule in final_rules)
-            level2_tags = ordered_unique(rule.level2 for rule in final_rules)
-            level3_tags = ordered_unique(rule.level3 for rule in final_rules)
-            matched_keywords = ordered_unique(
-                keyword
-                for rule in keyword_matched_rules
-                for keyword in rule.matched_keywords(abstract_text)
-            )
-
-            retained_row = build_retained_row(
-                row_values=row_values,
-                kept_indices=kept_indices,
-                output_headers=output_headers,
-                domestic=True,
-                matched=True,
-                matched_keywords=matched_keywords,
-                retention_basis=retention_basis,
-                level1_tags=level1_tags,
-                level2_tags=level2_tags,
-                level3_tags=level3_tags,
-            )
-            writer.writerow(retained_row)
-
-            transferor = normalize_org_name(row_values[header_to_index["转让人"]])
-            assignee = normalize_org_name(row_values[header_to_index["受让人"]])
-            if transferor and assignee:
-                network_record_count += 1
-                transferors.add(transferor)
-                assignees.add(assignee)
-                nodes.add(transferor)
-                nodes.add(assignee)
-                edges.add((transferor, assignee))
-
-    wb.close()
-
-    cleaning_summary = {
-        "year": year,
-        "source_file": source_path.name,
-        "raw_record_count": raw_count,
-        "domestic_record_count": domestic_count,
-        "ipc_matched_record_count": ipc_match_count,
-        "keyword_matched_record_count": keyword_match_count,
-        "direct_keep_record_count": direct_keep_count,
-        "final_retained_record_count": final_count,
-        "output_file": output_path.name,
-    }
-    network_summary = {
-        "year": year,
-        "record_count": network_record_count,
-        "unique_node_count": len(nodes),
-        "unique_edge_count": len(edges),
-        "unique_transferor_count": len(transferors),
-        "unique_assignee_count": len(assignees),
-    }
-    return cleaning_summary, network_summary
-
-
-def write_csv(path: Path, rows: list[dict[str, object]], fieldnames: list[str]) -> None:
-    with path.open("w", encoding="utf-8-sig", newline="") as csv_file:
-        writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(rows)
-
-
-def write_scope_note(output_dir: Path) -> None:
-    note = """# 样本口径说明
-
-- 当前输出为“AI相关专利转让”样本，不等同于“AI核心专利”样本。
-- 样本保留逻辑以 `sorting_hierarchy.xlsx` 中的 IPC 分类规则为主，摘要关键词仅作为补充保留依据。
-- 口径保持宽口径 AI-related 规则，以保证跨期和既有结果的可比性。
-- `2011-2015` 年份可作为 `2016` 起模型的历史窗口输入，不必直接作为主分析期展示。
-"""
-    (output_dir / "cleaning_scope_note.md").write_text(note, encoding="utf-8")
-
-
-def build_overall_network_summary(
-    cleaned_files: list[tuple[int, Path]],
-) -> dict[str, object]:
-    nodes: set[str] = set()
-    edges: set[tuple[str, str]] = set()
-    transferors: set[str] = set()
-    assignees: set[str] = set()
-    record_count = 0
-
-    for year, path in cleaned_files:
-        del year
-        with path.open("r", encoding="utf-8-sig", newline="") as csv_file:
-            reader = csv.DictReader(csv_file)
-            for row in reader:
-                transferor = normalize_org_name(row.get("转让人"))
-                assignee = normalize_org_name(row.get("受让人"))
-                if not transferor or not assignee:
-                    continue
-                record_count += 1
-                transferors.add(transferor)
-                assignees.add(assignee)
-                nodes.add(transferor)
-                nodes.add(assignee)
-                edges.add((transferor, assignee))
-
-    return {
-        "year": "ALL",
-        "record_count": record_count,
-        "unique_node_count": len(nodes),
-        "unique_edge_count": len(edges),
-        "unique_transferor_count": len(transferors),
-        "unique_assignee_count": len(assignees),
-    }
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description="清洗中国 AI 专利转让数据并生成网络统计。")
-    parser.add_argument("--years", nargs="*", type=int, help="仅处理指定年份，如 --years 2001 2002")
-    parser.add_argument(
-        "--output-subdir",
-        default=DEFAULT_OUTPUT_DIR.name,
-        help=f"输出到 data 下的子目录，默认 {DEFAULT_OUTPUT_DIR.name}",
-    )
-    parser.add_argument(
-        "--direct-keep-prefixes",
-        nargs="*",
-        help="指定主IPC分类号直通前缀，如 --direct-keep-prefixes G06N3 G06N5",
-    )
+def main():
+    parser = argparse.ArgumentParser(description='修订版 AI 专利转让清洗：日期核验、事件去重和层级路径保留')
+    parser.add_argument('--source-dir', type=Path, default=SOURCE_DIR)
+    parser.add_argument('--hierarchy', type=Path, default=HIERARCHY_PATH)
+    parser.add_argument('--output-dir', type=Path, default=DATA_DIR / 'cleaned_revision_2011_2024')
+    parser.add_argument('--years', nargs='+', type=int, default=list(range(2011, 2025)))
+    parser.add_argument('--direct-keep-prefixes', nargs='*')
+    parser.add_argument('--domestic-policy', choices=['legacy-proxy', 'both-addresses'], required=True,
+                        help='legacy-proxy=申请人城市及受让地址代理；both-addresses=真实转让人地址及受让地址关键词筛选，均非官方国别核验')
     args = parser.parse_args()
+    if len(args.years) != len(set(args.years)):
+        raise ValueError('年份不能重复')
+    files = discover_source_files(args.source_dir, set(args.years))
+    if sorted(y for y, _ in files) != sorted(args.years):
+        raise ValueError('每个请求年份须且仅须一个 xlsx；请核对缺年或同年多文件')
+    rules = load_hierarchy_rules(args.hierarchy)
+    if not rules:
+        raise ValueError('分类表没有可用规则')
+    require_empty(args.output_dir)
+    retained, counts = [], []
+    # Do not guess identities or date/year disagreements. Log rejected rows.
+    with (args.output_dir / 'rejected_rows.csv').open('w', encoding='utf-8-sig', newline='') as f:
+        reject = csv.DictWriter(f, fieldnames=['source_file', 'source_row', 'reason', 'application_id'])
+        reject.writeheader()
+        for filename_year, source in files:
+            counter = dict(year=filename_year, raw_record_count=0, domestic_record_count=0,
+                           ipc_matched_record_count=0, final_retained_record_count=0,
+                           invalid_identity_date_count=0, self_loop_count=0, ambiguous_party_count=0)
+            print(f'[READ] {filename_year} {source.name}',flush=True)
+            wanted={'专利名称','申请号','转让生效日','转让生效年份','转让人','受让人','专利类型','转让人类型','受让人类型','申请人地址','申请人城市','受让人地址','转让人地址','IPC主分类号','IPC分类号','摘要文本','验证原始CSV文件','验证原始CSV行号'}
+            headers,iterator = stream_records(source,wanted)
+            nonempty = [h for h in headers if h]
+            if len(set(nonempty)) != len(nonempty):
+                raise ValueError(f'{source}: 重复列名')
+            required = {'申请号','转让生效日','转让生效年份','转让人','受让人','专利类型','转让人类型','受让人类型','申请人地址','受让人地址','IPC主分类号','IPC分类号','摘要文本'}
+            required.add('申请人城市' if args.domestic_policy == 'legacy-proxy' else '转让人地址')
+            if required - set(headers):
+                raise ValueError(f'{source}: 缺列 {sorted(required-set(headers))}')
+            for line, row in iterator:
+                counter['raw_record_count'] += 1
+                if counter['raw_record_count'] % 50000 == 0:
+                    print(f'[PROGRESS] {filename_year} rows={counter["raw_record_count"]} retained={counter["final_retained_record_count"]}',flush=True)
+                try:
+                    if any('\n' in text(row.get(col)) for col in ['转让人','受让人']):
+                        counter['ambiguous_party_count'] += 1
+                        raise ValueError('多行主体，需核验主体对应关系')
+                    for col in ['申请号','转让人','受让人']:
+                        row[col] = actor(row.get(col))
+                        if not row[col]:
+                            raise ValueError(f'缺少{col}')
+                    if any(';' in row[col] or '\n' in row[col] for col in ['转让人','受让人']):
+                        counter['ambiguous_party_count'] += 1
+                        raise ValueError('多主体或多次转让串联，未验证事件对应关系，需拆分核验')
+                    row['转让生效日'] = date_iso(row['转让生效日'])
+                    effective_year = int(row['转让生效日'][:4])
+                    supplied_year = int(float(text(row['转让生效年份'])))
+                    if effective_year != filename_year or supplied_year != effective_year:
+                        raise ValueError('生效日、年份字段及文件年份不一致')
+                    row['转让生效年份'] = effective_year
+                    if row['转让人'] == row['受让人']:
+                        counter['self_loop_count'] += 1
+                        raise ValueError('自环，未纳入无自环网络')
+                except (ValueError, TypeError, OverflowError) as exc:
+                    counter['invalid_identity_date_count'] += 1
+                    reject.writerow(dict(source_file=source.name, source_row=line, reason=str(exc), application_id=text(row.get('申请号'))))
+                    continue
+                receiver_address = normalize_text(row['受让人地址'])
+                if args.domestic_policy == 'legacy-proxy':
+                    domestic = bool(normalize_text(row['申请人城市'])) and bool(receiver_address) and not contains_foreign_keyword(receiver_address)
+                else:
+                    sender_address = normalize_text(row['转让人地址'])
+                    domestic = bool(sender_address and receiver_address) and not contains_foreign_keyword(sender_address) and not contains_foreign_keyword(receiver_address)
+                if not domestic:
+                    continue
+                counter['domestic_record_count'] += 1
+                matched = [r for r in rules if r.matches(pick_primary_ipc(row['IPC主分类号'], row['IPC分类号']))]
+                if not matched:
+                    continue
+                counter['ipc_matched_record_count'] += 1
+                abstract = normalize_match_text(row['摘要文本'])
+                keyword_rules = select_most_specific_rules([r for r in matched if r.matched_keywords(abstract)])
+                prefixes = tuple(normalize_ipc(x) for x in args.direct_keep_prefixes) if args.direct_keep_prefixes else None
+                direct = [r for r in select_most_specific_rules(matched) if qualifies_direct_keep(r, prefixes)]
+                selected = keyword_rules or direct
+                if not selected:
+                    continue
+                counter['final_retained_record_count'] += 1
+                paths = sorted({(r.level1,r.level2,'' if r.level3 == '无' else r.level3) for r in selected})
+                row.update({'AI分类路径json': json.dumps(paths, ensure_ascii=False),
+                            '来源文件': source.name, '来源行': line,
+                            'AI保留依据': '摘要关键词' if keyword_rules else '具体IPC规则'})
+                retained.append(row)
 
-    selected_years = set(args.years) if args.years else None
-    output_dir = DATA_DIR / args.output_subdir
-    output_dir.mkdir(parents=True, exist_ok=True)
-    direct_keep_prefixes = tuple(normalize_ipc(prefix) for prefix in (args.direct_keep_prefixes or [])) or None
+            counts.append(counter)
+            print(f'[CLEAN] {filename_year}: retained rows={counter["final_retained_record_count"]}')
+    if not retained:
+        raise ValueError('无保留记录，查看筛选条件及 rejected_rows.csv')
+    events, audit = consolidate_events(pd.DataFrame(retained))
+    audit.to_csv(args.output_dir / 'event_dedup_audit.csv', index=False, encoding='utf-8-sig')
+    for year in args.years:
+        events[events['转让生效年份'] == year].to_csv(args.output_dir / f'ai_patent_transfer_{year}.csv', index=False, encoding='utf-8-sig')
+    for row in counts:
+        annual = events[events['转让生效年份'] == row['year']]
+        row['retained_event_count'] = len(annual)
+        row['unique_directed_edge_count'] = len(annual[['转让人','受让人']].drop_duplicates())
+        row['conflicting_event_count'] = int((annual['事件冲突json'] != '{}').sum())
+    pd.DataFrame(counts).to_csv(args.output_dir / 'cleaning_summary_by_year.csv', index=False, encoding='utf-8-sig')
+    (args.output_dir / 'cleaning_scope_note.md').write_text(
+        '本结果是经所选地址代理规则筛选的登记转让事件，不证明双方国别或市场化交易。\n'
+        '同一申请号、生效日、转让人与受让人合并；标签路径取并集；类型保留多重归属；冲突属性置空。\n'
+        '缺失标识、日期不符和自环进入 rejected_rows.csv；需要核验后才能用于最终样本。\n', encoding='utf-8')
+    parameters = {k: str(v) if isinstance(v, Path) else v for k,v in vars(args).items()}
+    save_manifest(args.output_dir / 'cleaning_manifest.json', 'cleaning', [args.hierarchy, *[p for _,p in files]], parameters,
+                  outputs={p.name: __import__('revision_common').digest(p) for p in args.output_dir.glob('*.csv')})
+    # These figures display actual counts only; no automatic stage selection.
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    summary = pd.DataFrame(counts).sort_values('year')
+    fig, ax = plt.subplots(figsize=(9,4))
+    for col in ['raw_record_count','final_retained_record_count','retained_event_count']:
+        ax.plot(summary['year'], summary[col], marker='.', label=col)
+    ax.set(xlabel='Effective year', ylabel='Count'); ax.legend(); fig.tight_layout()
+    fig.savefig(args.output_dir / 'annual_counts.png', dpi=180); plt.close(fig)
+    print(f'[DONE] unique retained events={len(events)}, directory={args.output_dir}')
 
-    rules = load_hierarchy_rules(HIERARCHY_PATH)
-    source_files = discover_source_files(SOURCE_DIR, selected_years)
-    if not source_files:
-        raise SystemExit("未发现可处理的年度源文件。")
-
-    cleaning_rows: list[dict[str, object]] = []
-    network_rows: list[dict[str, object]] = []
-    cleaned_files: list[tuple[int, Path]] = []
-
-    for year, source_path in source_files:
-        print(f"[START] {year} {source_path.name}")
-        cleaning_summary, network_summary = process_year_file(
-            year=year,
-            source_path=source_path,
-            rules=rules,
-            output_dir=output_dir,
-            direct_keep_prefixes=direct_keep_prefixes,
-        )
-        print(
-            "[DONE]",
-            year,
-            f"raw={cleaning_summary['raw_record_count']}",
-            f"domestic={cleaning_summary['domestic_record_count']}",
-            f"ai={cleaning_summary['final_retained_record_count']}",
-        )
-        cleaning_rows.append(cleaning_summary)
-        network_rows.append(network_summary)
-        cleaned_files.append((year, output_dir / f"ai_patent_transfer_{year}.csv"))
-
-    overall_network_row = build_overall_network_summary(cleaned_files)
-    network_rows.append(overall_network_row)
-
-    write_csv(
-        output_dir / "cleaning_summary_by_year.csv",
-        cleaning_rows,
-        [
-            "year",
-            "source_file",
-            "raw_record_count",
-            "domestic_record_count",
-            "ipc_matched_record_count",
-            "keyword_matched_record_count",
-            "direct_keep_record_count",
-            "final_retained_record_count",
-            "output_file",
-        ],
-    )
-    write_csv(
-        output_dir / "network_summary.csv",
-        network_rows,
-        [
-            "year",
-            "record_count",
-            "unique_node_count",
-            "unique_edge_count",
-            "unique_transferor_count",
-            "unique_assignee_count",
-        ],
-    )
-    write_scope_note(output_dir)
-    print(f"[DONE] 输出目录: {output_dir}")
-
-
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

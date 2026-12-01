@@ -1,0 +1,3 @@
+useDynLib(aicov)
+import(ergm)
+export(InitErgmTerm.aiexogenous)

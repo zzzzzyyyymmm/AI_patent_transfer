@@ -1,0 +1,10 @@
+Package: aicov
+Type: Package
+Title: Compact Fixed Exogenous Covariates for AI Transfer ERGMs
+Version: 0.1.0
+Authors@R: person("Research", "Workflow", role=c("aut","cre"), email="workflow@example.invalid")
+Description: Locally computed fixed dyadic covariates matching the Python model without allocating full n by n covariate matrices.
+License: GPL-3
+Imports: ergm
+LinkingTo: ergm
+Encoding: UTF-8
